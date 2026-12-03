@@ -25,8 +25,8 @@ use cad_extraction::extraction::reader::read_document;
     name = "cad-extract",
     author,
     version,
-    about = "Convert CAD files to JSON and roundtrip JSON back to DXF and DWG",
-    after_help = "Examples:\n  cad-extract cad2json /path/to/file.dwg --json-kind queryable --pretty\n  cad-extract json2cad /path/to/file.json --output output/restored\n  cad-extract semantic-diff original.dwg restored.dwg --pretty\n  cad-extract roundtrip-check /path/to/file.dwg --output-root test_outputs"
+    about = "Convert CAD files to spatial exchange formats and restore DXF/DWG",
+    after_help = "Examples:\n  cad-extract cad2json /path/to/file.dwg --json-kind geopackage --output output/file.gpkg\n  cad-extract json2cad output/file.gpkg --output output/restored\n  cad-extract semantic-diff original.dwg restored.dwg --pretty\n  cad-extract roundtrip-check /path/to/file.dwg --output-root test_outputs"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -42,7 +42,7 @@ enum Commands {
         visible_alias = "extract"
     )]
     ToJson(ToJsonArgs),
-    /// Convert roundtrip JSON back into both DXF and DWG
+    /// Convert reversible exchange files back into both DXF and DWG
     #[command(
         name = "json2cad",
         visible_alias = "to-cad",
@@ -65,6 +65,8 @@ enum JsonKind {
     Queryable,
     /// GeoJSON features with CAD metadata and a reversible CAD document member
     Geojson,
+    /// GeoPackage spatial database with CAD attributes and a reversible document table
+    Geopackage,
     /// Cleaner extracted header/tables/blocks JSON for downstream consumption
     Extracted,
 }
@@ -79,8 +81,8 @@ struct ToJsonArgs {
     #[arg(short, long)]
     output: Option<PathBuf>,
 
-    /// JSON shape to emit
-    #[arg(long, value_enum, default_value_t = JsonKind::Queryable)]
+    /// Exchange format to emit
+    #[arg(long, value_enum, default_value_t = JsonKind::Geopackage)]
     json_kind: JsonKind,
 
     /// Pretty print JSON output
@@ -247,7 +249,11 @@ fn run_to_json(args: &ToJsonArgs) -> Result<(), Box<dyn Error>> {
     let overall_start = Instant::now();
 
     for input_path in &files {
-        let output_path = resolve_json_output_path(input_path, args.output.as_deref(), is_batch);
+        let mut output_path =
+            resolve_json_output_path(input_path, args.output.as_deref(), is_batch);
+        if args.json_kind == JsonKind::Geopackage {
+            output_path.set_extension("gpkg");
+        }
 
         if args.verbose {
             eprint!(
@@ -299,10 +305,12 @@ fn run_to_json(args: &ToJsonArgs) -> Result<(), Box<dyn Error>> {
 }
 
 fn run_to_cad(args: &ToCadArgs) -> Result<(), Box<dyn Error>> {
-    let files = collect_input_files(&args.input, args.recursive, &["json"])?;
+    let files = collect_input_files(&args.input, args.recursive, &["json", "gpkg"])?;
 
     if files.is_empty() {
-        return Err("No JSON files found in the specified input(s).".into());
+        return Err(
+            "No reversible JSON or GeoPackage files found in the specified input(s).".into(),
+        );
     }
 
     let is_batch = files.len() > 1;
@@ -521,6 +529,7 @@ fn write_cad_to_json(
             });
             write_json_value(output, &value, pretty)?;
         }
+        JsonKind::Geopackage => write_cad_to_geopackage(input, output, &document)?,
         JsonKind::Extracted => {
             let cad_output = convert_document(&document);
             write_json_value(output, &cad_output, pretty)?;
@@ -646,6 +655,168 @@ fn polyline_geojson<F: Fn(Point2) -> serde_json::Value>(
     }
 }
 
+fn write_cad_to_geopackage(
+    input: &Path,
+    output: &Path,
+    document: &CadDocument,
+) -> Result<(), Box<dyn Error>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    ensure_parent_dir(output)?;
+    let extracted = extract_document(document.clone(), input.to_path_buf(), 0);
+    let source_file = EmbeddedSource::read(input)?;
+    let cad_payload = serde_json::json!({
+        "format": "cad-geopackage",
+        "schema_version": 1,
+        "document": document,
+        "source_file": source_file,
+    });
+    let payload = serde_json::to_string(&cad_payload)?;
+    let mut sql = String::from(
+        "PRAGMA application_id=1196437808;\nPRAGMA user_version=10300;\nBEGIN IMMEDIATE;\n\
+         CREATE TABLE IF NOT EXISTS gpkg_spatial_ref_sys (srs_name TEXT NOT NULL, srs_id INTEGER NOT NULL PRIMARY KEY, organization TEXT NOT NULL, organization_coordsys_id INTEGER NOT NULL, definition TEXT NOT NULL, description TEXT);\n\
+         INSERT OR IGNORE INTO gpkg_spatial_ref_sys VALUES ('Undefined Cartesian',-1,'NONE',-1,'undefined','undefined Cartesian coordinate reference system');\n\
+         CREATE TABLE IF NOT EXISTS gpkg_contents (table_name TEXT NOT NULL PRIMARY KEY, data_type TEXT NOT NULL, identifier TEXT UNIQUE, description TEXT DEFAULT '', last_change DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), min_x DOUBLE, min_y DOUBLE, max_x DOUBLE, max_y DOUBLE, srs_id INTEGER, FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys(srs_id));\n\
+         CREATE TABLE IF NOT EXISTS gpkg_geometry_columns (table_name TEXT NOT NULL, column_name TEXT NOT NULL, geometry_type_name TEXT NOT NULL, srs_id INTEGER NOT NULL, z TINYINT NOT NULL, m TINYINT NOT NULL, PRIMARY KEY (table_name,column_name), FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys(srs_id));\n\
+         DROP TABLE IF EXISTS cad_entities; DROP TABLE IF EXISTS cad_exchange;\n\
+         CREATE TABLE cad_entities (fid INTEGER PRIMARY KEY AUTOINCREMENT, geom BLOB, cad_handle TEXT NOT NULL, cad_owner_handle TEXT NOT NULL, entity_type TEXT NOT NULL, layer_name TEXT NOT NULL, block_name TEXT, style_json TEXT NOT NULL, cad_geometry_json TEXT NOT NULL);\n\
+         CREATE TABLE cad_exchange (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);\n\
+         INSERT OR REPLACE INTO gpkg_contents(table_name,data_type,identifier,description,srs_id) VALUES ('cad_entities','features','cad_entities','CAD entity features',-1);\n\
+         INSERT OR REPLACE INTO gpkg_geometry_columns(table_name,column_name,geometry_type_name,srs_id,z,m) VALUES ('cad_entities','geom','GEOMETRY',-1,0,0);\n",
+    );
+    sql.push_str(&format!(
+        "INSERT INTO cad_exchange(id,payload) VALUES(1,{});\n",
+        sql_quote(&payload)
+    ));
+    for entity in &extracted.entities {
+        let feature = geojson_feature(entity);
+        let geometry = feature
+            .get("geometry")
+            .and_then(|g| geopackage_geometry(g).ok());
+        let geometry_sql = geometry
+            .map(|bytes| format!("X'{}'", hex_bytes(&bytes)))
+            .unwrap_or_else(|| "NULL".to_owned());
+        let style = serde_json::to_string(&entity.style)?;
+        let cad_geometry = serde_json::to_string(&entity.geometry)?;
+        sql.push_str(&format!(
+            "INSERT INTO cad_entities(geom,cad_handle,cad_owner_handle,entity_type,layer_name,block_name,style_json,cad_geometry_json) VALUES({},{},{},{},{},{},{},{});\n",
+            geometry_sql,
+            sql_quote(&format!("{:X}", entity.handle)),
+            sql_quote(&format!("{:X}", entity.owner_handle)),
+            sql_quote(&entity.entity_type),
+            sql_quote(&entity.layer_name),
+            entity.block_name.as_deref().map(sql_quote).unwrap_or_else(|| "NULL".to_owned()),
+            sql_quote(&style),
+            sql_quote(&cad_geometry),
+        ));
+    }
+    sql.push_str("COMMIT;\n");
+    let mut child = Command::new("sqlite3")
+        .arg("-batch")
+        .arg(output)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            format!("could not start sqlite3 (required for GeoPackage export): {error}")
+        })?;
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(sql.as_bytes())?;
+    let result = child.wait_with_output()?;
+    if !result.status.success() {
+        return Err(format!(
+            "sqlite3 failed to write GeoPackage: {}",
+            String::from_utf8_lossy(&result.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn sql_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn geopackage_geometry(geometry: &serde_json::Value) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut wkb = Vec::new();
+    match geometry.get("type").and_then(serde_json::Value::as_str) {
+        Some("Point") => {
+            wkb.extend([1]);
+            wkb.extend(1u32.to_le_bytes());
+            write_wkb_point(
+                &mut wkb,
+                geometry
+                    .get("coordinates")
+                    .ok_or("missing point coordinates")?,
+            )?;
+        }
+        Some("LineString") => {
+            wkb.extend([1]);
+            wkb.extend(2u32.to_le_bytes());
+            let points = geometry
+                .get("coordinates")
+                .and_then(serde_json::Value::as_array)
+                .ok_or("invalid line coordinates")?;
+            wkb.extend((points.len() as u32).to_le_bytes());
+            for point in points {
+                write_wkb_point(&mut wkb, point)?;
+            }
+        }
+        Some("Polygon") => {
+            wkb.extend([1]);
+            wkb.extend(3u32.to_le_bytes());
+            let rings = geometry
+                .get("coordinates")
+                .and_then(serde_json::Value::as_array)
+                .ok_or("invalid polygon coordinates")?;
+            wkb.extend((rings.len() as u32).to_le_bytes());
+            for ring in rings {
+                let points = ring.as_array().ok_or("invalid polygon ring")?;
+                wkb.extend((points.len() as u32).to_le_bytes());
+                for point in points {
+                    write_wkb_point(&mut wkb, point)?;
+                }
+            }
+        }
+        _ => return Err("unsupported GeoPackage geometry".into()),
+    }
+    let mut blob = b"GP".to_vec();
+    blob.extend([0, 1]); // version 0, little endian, no envelope
+    blob.extend((-1i32).to_le_bytes()); // undefined Cartesian SRS
+    blob.extend(wkb);
+    Ok(blob)
+}
+
+fn write_wkb_point(output: &mut Vec<u8>, value: &serde_json::Value) -> Result<(), Box<dyn Error>> {
+    let coordinates = value.as_array().ok_or("invalid point coordinates")?;
+    if coordinates.len() < 2 {
+        return Err("point has fewer than two coordinates".into());
+    }
+    for coordinate in coordinates.iter().take(2) {
+        output.extend(
+            coordinate
+                .as_f64()
+                .ok_or("non-numeric coordinate")?
+                .to_le_bytes(),
+        );
+    }
+    Ok(())
+}
+
 fn write_json_to_cad(input: &Path, output_base: &Path) -> Result<usize, Box<dyn Error>> {
     let (document, source_file) = read_roundtrip_json(input)?;
     let entity_count = document.entity_count();
@@ -718,8 +889,15 @@ fn repair_dxf_version_header(path: &Path, version: DxfVersion) -> Result<(), Box
 fn read_roundtrip_json(
     path: &Path,
 ) -> Result<(CadDocument, Option<EmbeddedSource>), Box<dyn Error>> {
-    let reader = BufReader::new(File::open(path)?);
-    let value: serde_json::Value = serde_json::from_reader(reader).map_err(|source| {
+    let value: serde_json::Value = if path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gpkg"))
+    {
+        read_geopackage_payload(path)?
+    } else {
+        let reader = BufReader::new(File::open(path)?);
+        serde_json::from_reader(reader).map_err(|source| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -728,7 +906,8 @@ fn read_roundtrip_json(
                 source
             ),
         )
-    })?;
+        })?
+    };
 
     // Queryable documents wrap the original library document alongside derived
     // indexes. Keep accepting the original bare CadDocument JSON for backwards
@@ -810,6 +989,44 @@ fn read_roundtrip_json(
         )
     })?;
     Ok((document, source_file))
+}
+
+fn read_geopackage_payload(path: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
+    use std::process::Command;
+    let result = Command::new("sqlite3")
+        .arg("-batch")
+        .arg("-json")
+        .arg(path)
+        .arg("SELECT payload FROM cad_exchange WHERE id=1;")
+        .output()
+        .map_err(|error| {
+            format!("could not start sqlite3 (required for GeoPackage import): {error}")
+        })?;
+    if !result.status.success() {
+        return Err(format!(
+            "sqlite3 failed to read GeoPackage: {}",
+            String::from_utf8_lossy(&result.stderr)
+        )
+        .into());
+    }
+    let rows: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    let payload = rows
+        .as_array()
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.get("payload"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or("GeoPackage has no reversible CAD payload in cad_exchange")?;
+    let mut value: serde_json::Value = serde_json::from_str(payload)?;
+    if value.get("format").and_then(serde_json::Value::as_str) != Some("cad-geopackage")
+        || value
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            != Some(1)
+    {
+        return Err("unsupported cad-geopackage schema".into());
+    }
+    value["format"] = serde_json::Value::String("cad-exchange".to_owned());
+    Ok(value)
 }
 
 #[derive(Serialize)]
@@ -2584,6 +2801,39 @@ mod tests {
         assert_eq!(value["cad"]["format"], "cad-geojson");
 
         assert_eq!(write_json_to_cad(&json_path, &output_base).unwrap(), 1);
+        assert_eq!(
+            fs::read(&source_path).unwrap(),
+            fs::read(with_extension(&output_base, "dxf")).unwrap()
+        );
+    }
+
+    #[test]
+    fn geopackage_exports_spatial_features_and_roundtrips_cad_document() {
+        let temp_dir = TempDirGuard::new("geopackage_roundtrip");
+        let source_path = temp_dir.path.join("source.dxf");
+        let gpkg_path = temp_dir.path.join("source.gpkg");
+        let output_base = temp_dir.path.join("restored");
+        let mut document = CadDocument::new();
+        let mut line = Line::from_coords(1.0, 2.0, 0.0, 3.0, 4.0, 0.0);
+        line.common.layer = "WALLS".to_owned();
+        document.add_entity(EntityType::Line(line)).unwrap();
+        DxfWriter::new(&document)
+            .write_to_file(&source_path)
+            .unwrap();
+
+        write_cad_to_json(&source_path, &gpkg_path, JsonKind::Geopackage, false).unwrap();
+        let query = std::process::Command::new("sqlite3")
+            .arg("-batch")
+            .arg("-json")
+            .arg(&gpkg_path)
+            .arg("SELECT count(*) AS n, min(layer_name) AS layer FROM cad_entities;")
+            .output()
+            .unwrap();
+        assert!(query.status.success());
+        let result: Value = serde_json::from_slice(&query.stdout).unwrap();
+        assert_eq!(result[0]["n"], 1);
+        assert_eq!(result[0]["layer"], "WALLS");
+        assert_eq!(write_json_to_cad(&gpkg_path, &output_base).unwrap(), 1);
         assert_eq!(
             fs::read(&source_path).unwrap(),
             fs::read(with_extension(&output_base, "dxf")).unwrap()

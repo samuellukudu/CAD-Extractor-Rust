@@ -1,6 +1,6 @@
 # CAD Extractor
 
-The Rust CLI converts DXF/DWG drawings to JSON, restores JSON to DXF and DWG, and checks roundtrip fidelity. Run commands from `cad_extraction/`.
+The Rust CLI converts DXF/DWG drawings to spatial exchange formats, restores them to DXF and DWG, and checks roundtrip fidelity. The default output is GeoPackage; use `--json-kind queryable` or `--json-kind geojson` for JSON alternatives. Run commands from `cad_extraction/`.
 
 ## Reversible, searchable JSON
 
@@ -23,6 +23,15 @@ Export a GeoJSON `FeatureCollection` with `cad2json --json-kind geojson`. Featur
 ```sh
 cargo run -- cad2json "data/Floor plan.dxf" --json-kind geojson --pretty --output "output/Floor plan.geojson"
 cargo run -- json2cad "output/Floor plan.geojson" --output output/restored
+```
+
+## GeoPackage spatial database
+
+Export to a SQLite GeoPackage with one spatial feature per CAD entity. This is the default `cad2json` output format. The `cad_entities` table stores geometry plus handle, owner, type, layer, block, style, and exact CAD geometry columns. `cad_exchange` stores the complete source document and original bytes for roundtrip restoration. Export and import require the `sqlite3` command-line tool. The initial reverse path restores from `cad_exchange`; edits to `cad_entities` are queryable in GIS but do not yet modify the restored drawing.
+
+```sh
+cargo run -- cad2json "data/Floor plan.dxf" --json-kind geopackage --output "output/Floor plan.gpkg"
+cargo run -- json2cad "output/Floor plan.gpkg" --output output/restored
 ```
 
 `layer_semantics` provides candidate interpretations for recognized AIA-style layer prefixes and marks all other names `unmapped`. Candidate labels are hints, not authoritative project meanings. Keep the original layer names and add reviewed project-specific mappings before treating unmapped layers as semantically understood.
