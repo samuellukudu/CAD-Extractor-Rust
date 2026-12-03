@@ -18,7 +18,7 @@ Queryable JSON includes `spatial_audit.block_instance_bounds` for block instance
 
 ## GeoJSON experiment
 
-Export a GeoJSON `FeatureCollection` with `cad2json --json-kind geojson`. Features include standard 2D GeoJSON geometry where practical, plus `cad_*` properties for entity handles, types, layers, styles, and exact normalized CAD geometry. Circles, arcs, and ellipses are approximated for display; hatches and unsupported entities have null geometry. The top-level `cad` foreign member embeds the complete source document and original file bytes, so `json2cad` can restore the source exactly and generate the alternate CAD format. Removing that member leaves ordinary GeoJSON for GIS tools, but it is no longer reversible to CAD.
+Export a CAD-oriented `FeatureCollection` with `cad2json --json-kind geojson`. Features include 2D geometry plus `cad_*` properties for entity handles, types, layers, styles, and exact normalized CAD geometry. Circles, arcs, ellipses, splines, and bulged polylines are linearized; hatch boundaries are exported as `MultiLineString`; unsupported entities have null geometry. Coordinates are local CAD X/Y values in drawing units, explicitly marked in the `cad` foreign member. They are not RFC 7946 WGS 84 longitude/latitude and require a known CRS transform before use as geographic GeoJSON. The `cad` member embeds the complete source document and original file bytes. Geometry edits to lines and polylines, layer changes to existing layers, and feature deletions are applied by `json2cad`; additions and style edits are rejected for now. Removing the `cad` member makes the file non-reversible to CAD.
 
 ```sh
 cargo run -- cad2json "data/Floor plan.dxf" --json-kind geojson --pretty --output "output/Floor plan.geojson"
@@ -27,7 +27,7 @@ cargo run -- json2cad "output/Floor plan.geojson" --output output/restored
 
 ## GeoPackage spatial database
 
-Export to a SQLite GeoPackage with one spatial feature per CAD entity. This is the default `cad2json` output format. The `cad_entities` table stores geometry plus handle, owner, type, layer, block, style, and exact CAD geometry columns. `cad_exchange` stores the complete source document and original bytes for roundtrip restoration. Export and import require the `sqlite3` command-line tool. The initial reverse path restores from `cad_exchange`; edits to `cad_entities` are queryable in GIS but do not yet modify the restored drawing.
+Export to a SQLite GeoPackage with one spatial feature per CAD entity. This is the default `cad2json` output format. `cad_entities` stores spatial features and entity attributes; `cad_layers`, `cad_blocks`, and `cad_linetypes` provide relational lookup tables; `cad_exchange` stores the complete source document and original bytes. Coordinates use the GeoPackage undefined Cartesian SRS (`-1`); drawing unit code and coordinate-space notes are stored with the exchange payload. Geometry edits to lines and polylines, layer assignments to existing layers, and entity deletions are applied by `json2cad`. New entities, style edits, edits to layer/block/linetype definitions, and geometry edits for other entity types currently return an error or are not synchronized. Export and import require the `sqlite3` command-line tool.
 
 ```sh
 cargo run -- cad2json "data/Floor plan.dxf" --json-kind geopackage --output "output/Floor plan.gpkg"
@@ -35,6 +35,17 @@ cargo run -- json2cad "output/Floor plan.gpkg" --output output/restored
 ```
 
 `layer_semantics` provides candidate interpretations for recognized AIA-style layer prefixes and marks all other names `unmapped`. Candidate labels are hints, not authoritative project meanings. Keep the original layer names and add reviewed project-specific mappings before treating unmapped layers as semantically understood.
+
+## Remaining conversion priorities
+
+The current exchange paths are useful for inspection and limited spatial edits, but they do not yet provide complete, lossless editing in the spatial formats. The main follow-up work is:
+
+1. **Coordinate reference systems:** accept an explicit CRS or transform, record it in the exchange metadata, and reproject to WGS 84 when producing interoperable RFC 7946 GeoJSON. Without a supplied CRS, preserve CAD-local coordinates and label them as such; do not guess a geographic reference.
+2. **Complete edit synchronization:** support inserting features, editing and deleting every supported CAD entity type, and updating style and layer/block/linetype definitions. Reject unsupported changes with entity-specific diagnostics so a partial restore cannot look successful.
+3. **Native CAD fidelity:** define roundtrip behavior for nested block instances, dimensions, text and multiline text, hatches, proxy/custom entities, and XREF-dependent geometry. Keep native CAD properties alongside spatial approximations and report which entities cannot be represented or edited faithfully.
+4. **Validation and scale:** add broader real-drawing fixtures for DWG/DXF versions and uncommon entities, verify spatial metadata and geometry validity, and benchmark export, restore, file size, and memory on both small and large drawings before changing the default format.
+
+Until these are implemented, GeoJSON and GeoPackage should be treated as CAD-aware exchange formats with limited edits. The embedded CAD payload is required for restoration, and only the edit types listed above are synchronized today.
 
 ## Roundtrip validation
 
