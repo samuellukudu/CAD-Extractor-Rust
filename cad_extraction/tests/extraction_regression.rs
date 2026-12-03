@@ -1,10 +1,7 @@
 use std::{path::PathBuf, time::Instant};
 
 use acadrust::{Arc, CadDocument, Circle, EntityType, Line, Point, Vector3};
-use cad_extraction::{
-    extraction::extractor::extract_document,
-    ui::panels::WGPU_RECOMMENDATION_THRESHOLD,
-};
+use cad_extraction::extraction::extractor::extract_document;
 
 #[test]
 fn extract_document_creates_layer_index_and_bounds() {
@@ -59,9 +56,4 @@ fn extraction_perf_baseline_generated_geometry() {
 
     assert_eq!(output.stats.total_entities, 20_000);
     assert!(elapsed < 10_000, "extraction took too long: {elapsed}ms");
-}
-
-#[test]
-fn wgpu_gate_threshold_is_defined() {
-    assert!(WGPU_RECOMMENDATION_THRESHOLD >= 100_000);
 }

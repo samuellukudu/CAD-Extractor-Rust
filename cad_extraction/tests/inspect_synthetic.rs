@@ -1,6 +1,6 @@
-use std::path::PathBuf;
-use cad_extraction::extraction::extractor::extract_document;
 use acadrust::{CadDocument, EntityType, Line, Vector3};
+use cad_extraction::extraction::extractor::extract_document;
+use std::path::PathBuf;
 
 #[test]
 fn inspect() {

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use acadrust::{CadDocument, DxfReader, DwgReader};
+use acadrust::{CadDocument, DwgReader, DxfReader};
 
 use super::error::ExtractionError;
 
@@ -41,10 +41,11 @@ pub fn read_document(path: &Path) -> Result<CadDocument, ExtractionError> {
                 source,
             }),
         CadFileFormat::Dwg => {
-            let mut reader = DwgReader::from_file(path).map_err(|source| ExtractionError::Parse {
-                path: normalized_path.clone(),
-                source,
-            })?;
+            let mut reader =
+                DwgReader::from_file(path).map_err(|source| ExtractionError::Parse {
+                    path: normalized_path.clone(),
+                    source,
+                })?;
             reader.read().map_err(|source| ExtractionError::Parse {
                 path: normalized_path,
                 source,

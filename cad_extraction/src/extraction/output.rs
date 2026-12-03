@@ -7,8 +7,8 @@
 
 use std::collections::BTreeMap;
 
-use serde::ser::{SerializeMap, Serializer};
 use serde::Serialize;
+use serde::ser::{SerializeMap, Serializer};
 
 // ────────────────────────── Top-level output ──────────────────────────
 
@@ -439,23 +439,23 @@ pub enum HatchEdgeOutput {
 pub fn aci_to_rgb_decimal(index: u8) -> u32 {
     // Standard ACI colors (indices 1-9)
     match index {
-        0 => 0,              // ByBlock (black)
-        1 => 16711680,       // Red     (255,0,0)
-        2 => 16776960,       // Yellow  (255,255,0)
-        3 => 65280,          // Green   (0,255,0)
-        4 => 65535,          // Cyan    (0,255,255)
-        5 => 255,            // Blue    (0,0,255)
-        6 => 16711935,       // Magenta (255,0,255)
-        7 => 16777215,       // White   (255,255,255)
-        8 => 8421504,        // Dark grey (128,128,128)
-        9 => 12632256,       // Light grey (192,192,192)
-        250 => 3355443,      // (51,51,51)
-        251 => 5000268,      // (76,76,76)
-        252 => 6710886,      // (102,102,102)
-        253 => 8421504,      // (128,128,128)
-        254 => 14079702,     // (214,214,214) - often used
-        255 => 16777215,     // White
-        _ => 16777215,       // Fallback to white for unmapped indices
+        0 => 0,          // ByBlock (black)
+        1 => 16711680,   // Red     (255,0,0)
+        2 => 16776960,   // Yellow  (255,255,0)
+        3 => 65280,      // Green   (0,255,0)
+        4 => 65535,      // Cyan    (0,255,255)
+        5 => 255,        // Blue    (0,0,255)
+        6 => 16711935,   // Magenta (255,0,255)
+        7 => 16777215,   // White   (255,255,255)
+        8 => 8421504,    // Dark grey (128,128,128)
+        9 => 12632256,   // Light grey (192,192,192)
+        250 => 3355443,  // (51,51,51)
+        251 => 5000268,  // (76,76,76)
+        252 => 6710886,  // (102,102,102)
+        253 => 8421504,  // (128,128,128)
+        254 => 14079702, // (214,214,214) - often used
+        255 => 16777215, // White
+        _ => 16777215,   // Fallback to white for unmapped indices
     }
 }
 

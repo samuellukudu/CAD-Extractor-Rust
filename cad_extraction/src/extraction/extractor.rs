@@ -6,7 +6,10 @@ use std::{
 
 use acadrust::{
     CadDocument, Color, EntityType, Handle, LineWeight,
-    entities::{SplineFlags, hatch::{BoundaryEdge, BoundaryPath}},
+    entities::{
+        SplineFlags,
+        hatch::{BoundaryEdge, BoundaryPath},
+    },
     objects::ObjectType,
 };
 
@@ -24,7 +27,11 @@ use super::{
 pub fn extract_file(path: &Path) -> Result<ExtractedDrawing, ExtractionError> {
     let start = Instant::now();
     let document = read_document(path)?;
-    Ok(extract_document(document, path.to_path_buf(), start.elapsed().as_millis()))
+    Ok(extract_document(
+        document,
+        path.to_path_buf(),
+        start.elapsed().as_millis(),
+    ))
 }
 
 pub fn extract_document(
@@ -380,17 +387,19 @@ fn to_hatch_boundary_edge(edge: &BoundaryEdge) -> HatchBoundaryEdgeGeometry {
                 .map(|point| Point2::new(point.x, point.y))
                 .collect(),
         }),
-        BoundaryEdge::Polyline(polyline) => HatchBoundaryEdgeGeometry::Polyline(Polyline2DGeometry {
-            vertices: polyline
-                .vertices
-                .iter()
-                .map(|point| BulgeVertex {
-                    location: Point2::new(point.x, point.y),
-                    bulge: point.z,
-                })
-                .collect(),
-            closed: polyline.is_closed,
-        }),
+        BoundaryEdge::Polyline(polyline) => {
+            HatchBoundaryEdgeGeometry::Polyline(Polyline2DGeometry {
+                vertices: polyline
+                    .vertices
+                    .iter()
+                    .map(|point| BulgeVertex {
+                        location: Point2::new(point.x, point.y),
+                        bulge: point.z,
+                    })
+                    .collect(),
+                closed: polyline.is_closed,
+            })
+        }
     }
 }
 

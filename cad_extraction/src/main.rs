@@ -8,12 +8,12 @@ use std::{
     time::Instant,
 };
 
-use acadrust::{CadDocument, DwgWriter, DxfVersion, DxfWriter};
+use acadrust::{CadDocument, DwgWriter, DxfVersion, DxfWriter, EntityType};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use cad_extraction::extraction::converter::convert_document;
-use cad_extraction::extraction::extractor::extract_file;
+use cad_extraction::extraction::extractor::{extract_document, extract_file};
 use cad_extraction::extraction::models::{
     Bounds2D, CadColorSpec, CadLineWeightSpec, EntityStyle, ExtractedDrawing,
     HatchBoundaryEdgeGeometry, HatchBoundaryPathGeometry, Point2, SceneEntity, SceneGeometry,
@@ -26,7 +26,7 @@ use cad_extraction::extraction::reader::read_document;
     author,
     version,
     about = "Convert CAD files to JSON and roundtrip JSON back to DXF and DWG",
-    after_help = "Examples:\n  cad-extract cad2json /path/to/file.dwg --json-kind roundtrip --pretty\n  cad-extract json2cad /path/to/file.json --output output/restored\n  cad-extract semantic-diff original.dwg restored.dwg --pretty\n  cad-extract roundtrip-check /path/to/file.dwg --output-root test_outputs"
+    after_help = "Examples:\n  cad-extract cad2json /path/to/file.dwg --json-kind queryable --pretty\n  cad-extract json2cad /path/to/file.json --output output/restored\n  cad-extract semantic-diff original.dwg restored.dwg --pretty\n  cad-extract roundtrip-check /path/to/file.dwg --output-root test_outputs"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -36,10 +36,18 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Convert DXF/DWG files into JSON
-    #[command(name = "cad2json", visible_alias = "to-json", visible_alias = "extract")]
+    #[command(
+        name = "cad2json",
+        visible_alias = "to-json",
+        visible_alias = "extract"
+    )]
     ToJson(ToJsonArgs),
     /// Convert roundtrip JSON back into both DXF and DWG
-    #[command(name = "json2cad", visible_alias = "to-cad", visible_alias = "from-json")]
+    #[command(
+        name = "json2cad",
+        visible_alias = "to-cad",
+        visible_alias = "from-json"
+    )]
     ToCad(ToCadArgs),
     /// Compare two CAD files semantically after normalizing unstable metadata
     #[command(name = "semantic-diff", visible_alias = "compare-cad")]
@@ -53,6 +61,10 @@ enum Commands {
 enum JsonKind {
     /// Full acadrust document JSON that can be converted back to CAD
     Roundtrip,
+    /// Reversible document JSON with entity records and lookup indexes
+    Queryable,
+    /// GeoJSON features with CAD metadata and a reversible CAD document member
+    Geojson,
     /// Cleaner extracted header/tables/blocks JSON for downstream consumption
     Extracted,
 }
@@ -68,7 +80,7 @@ struct ToJsonArgs {
     output: Option<PathBuf>,
 
     /// JSON shape to emit
-    #[arg(long, value_enum, default_value_t = JsonKind::Roundtrip)]
+    #[arg(long, value_enum, default_value_t = JsonKind::Queryable)]
     json_kind: JsonKind,
 
     /// Pretty print JSON output
@@ -164,6 +176,9 @@ struct SemanticSnapshot {
     block_counts: BTreeMap<String, usize>,
     entity_type_counts: BTreeMap<String, usize>,
     entity_fingerprints: BTreeMap<String, usize>,
+    entity_handle_counts: BTreeMap<String, usize>,
+    entities_without_handles: usize,
+    duplicate_entity_handles: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -190,11 +205,14 @@ struct SemanticDiffReport {
     block_counts_equal: bool,
     entity_type_counts_equal: bool,
     entity_fingerprints_equal: bool,
+    entity_handles_preserved: bool,
     layer_differences: Vec<CountDifference>,
     block_differences: Vec<CountDifference>,
     entity_type_differences: Vec<CountDifference>,
     fingerprint_differences: Vec<CountDifference>,
     omitted_fingerprint_differences: usize,
+    handle_differences: Vec<CountDifference>,
+    omitted_handle_differences: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -385,7 +403,9 @@ fn run_roundtrip_check(args: &RoundtripCheckArgs) -> Result<(), Box<dyn Error>> 
     let mut skipped = 0usize;
 
     for input_path in &files {
-        let stem = file_stem_or_default(input_path).to_string_lossy().to_string();
+        let stem = file_stem_or_default(input_path)
+            .to_string_lossy()
+            .to_string();
         let json_path = cad2json_dir.join(format!("{stem}.roundtrip.json"));
         let cad_output_base = json2cad_dir.join(&stem);
         let report_path = semantic_diff_dir.join(format!("{stem}.semantic_diff.json"));
@@ -402,9 +422,10 @@ fn run_roundtrip_check(args: &RoundtripCheckArgs) -> Result<(), Box<dyn Error>> 
             .extension()
             .and_then(OsStr::to_str)
             .ok_or_else(|| format!("Input has no extension: {}", input_path.display()))?;
-        let restored_path = with_extension(&cad_output_base, &original_extension.to_ascii_lowercase());
+        let restored_path =
+            with_extension(&cad_output_base, &original_extension.to_ascii_lowercase());
 
-        write_cad_to_json(input_path, &json_path, JsonKind::Roundtrip, args.pretty)?;
+        write_cad_to_json(input_path, &json_path, JsonKind::Queryable, args.pretty)?;
         write_json_to_cad(&json_path, &cad_output_base)?;
 
         let report = semantic_diff_from_paths(input_path, &restored_path, args.detail_limit)?;
@@ -445,7 +466,9 @@ fn run_roundtrip_check(args: &RoundtripCheckArgs) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-fn build_roundtrip_skip_report(input_path: &Path) -> Result<Option<RoundtripSkipReport>, Box<dyn Error>> {
+fn build_roundtrip_skip_report(
+    input_path: &Path,
+) -> Result<Option<RoundtripSkipReport>, Box<dyn Error>> {
     let source_version = sniff_dxf_header_version(input_path)?;
     let should_skip = source_version
         .as_deref()
@@ -475,6 +498,29 @@ fn write_cad_to_json(
 
     match json_kind {
         JsonKind::Roundtrip => write_json_value(output, &document, pretty)?,
+        JsonKind::Queryable => {
+            let extracted = extract_document(document, input.to_path_buf(), 0);
+            let source_file = EmbeddedSource::read(input)?;
+            let queryable = build_queryable_output(&extracted.document, &extracted, source_file);
+            write_json_value(output, &queryable, pretty)?;
+        }
+        JsonKind::Geojson => {
+            let extracted = extract_document(document.clone(), input.to_path_buf(), 0);
+            let source_file = EmbeddedSource::read(input)?;
+            let features: Vec<_> = extracted.entities.iter().map(geojson_feature).collect();
+            let value = serde_json::json!({
+                "type": "FeatureCollection",
+                "name": input.file_stem().and_then(OsStr::to_str).unwrap_or("drawing"),
+                "features": features,
+                "cad": {
+                    "format": "cad-geojson",
+                    "schema_version": 1,
+                    "document": document,
+                    "source_file": source_file
+                }
+            });
+            write_json_value(output, &value, pretty)?;
+        }
         JsonKind::Extracted => {
             let cad_output = convert_document(&document);
             write_json_value(output, &cad_output, pretty)?;
@@ -484,8 +530,124 @@ fn write_cad_to_json(
     Ok(entity_count)
 }
 
+fn geojson_feature(entity: &SceneEntity) -> serde_json::Value {
+    use SceneGeometry::*;
+    let point = |p: Point2| serde_json::json!([p.x, p.y]);
+    let line = |points: Vec<serde_json::Value>| serde_json::json!({"type":"LineString","coordinates":points});
+    let geometry = match &entity.geometry {
+        Line { start, end } => Some(line(vec![point(*start), point(*end)])),
+        Circle { center, radius } => Some(serde_json::json!({
+            "type":"Polygon", "coordinates":[close_ring(sample_curve(0.0, std::f64::consts::TAU, 64, |a| Point2::new(center.x + radius * a.cos(), center.y + radius * a.sin())).into_iter().map(point).collect::<Vec<_>>())]
+        })),
+        Arc {
+            center,
+            radius,
+            start_angle,
+            end_angle,
+        } => Some(line(
+            sample_curve(*start_angle, *end_angle, 32, |a| {
+                Point2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+            })
+            .into_iter()
+            .map(point)
+            .collect(),
+        )),
+        Ellipse {
+            center,
+            major_axis,
+            minor_axis_ratio,
+            start_parameter,
+            end_parameter,
+        } => {
+            let x = major_axis.x;
+            let y = major_axis.y;
+            let minor = Point2::new(-y * minor_axis_ratio, x * minor_axis_ratio);
+            Some(line(
+                sample_curve(*start_parameter, *end_parameter, 48, |a| {
+                    Point2::new(
+                        center.x + x * a.cos() + minor.x * a.sin(),
+                        center.y + y * a.cos() + minor.y * a.sin(),
+                    )
+                })
+                .into_iter()
+                .map(point)
+                .collect(),
+            ))
+        }
+        LwPolyline { polyline } | Polyline2D { polyline } => Some(polyline_geojson(
+            &polyline
+                .vertices
+                .iter()
+                .map(|v| v.location)
+                .collect::<Vec<_>>(),
+            polyline.closed,
+            &point,
+        )),
+        Polyline3D { polyline } => Some(polyline_geojson(
+            &polyline.vertices,
+            polyline.closed,
+            &point,
+        )),
+        Solid { points } => Some(
+            serde_json::json!({"type":"Polygon","coordinates":[close_ring(points.iter().copied().map(point).collect())]}),
+        ),
+        Text { position, .. } => {
+            Some(serde_json::json!({"type":"Point","coordinates":point(*position)}))
+        }
+        Insert { transform, .. } | Dimension { transform, .. } => {
+            Some(serde_json::json!({"type":"Point","coordinates":point(transform.position)}))
+        }
+        Spline { spline } => Some(line(
+            spline.control_points.iter().copied().map(point).collect(),
+        )),
+        Hatch { .. } | Unsupported { .. } => None,
+    };
+    serde_json::json!({
+        "type":"Feature",
+        "id": format!("{:X}", entity.handle),
+        "geometry": geometry,
+        "properties": {
+            "cad_handle": format!("{:X}", entity.handle),
+            "cad_owner_handle": format!("{:X}", entity.owner_handle),
+            "cad_entity_type": entity.entity_type,
+            "cad_layer": entity.layer_name,
+            "cad_block": entity.block_name,
+            "cad_style": entity.style,
+            "cad_geometry": entity.geometry
+        }
+    })
+}
+
+fn sample_curve<F: Fn(f64) -> Point2>(start: f64, end: f64, segments: usize, at: F) -> Vec<Point2> {
+    (0..=segments)
+        .map(|i| at(start + (end - start) * i as f64 / segments as f64))
+        .collect()
+}
+
+fn close_ring(mut points: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    if let Some(first) = points.first().cloned() {
+        if points.last() != Some(&first) {
+            points.push(first);
+        }
+    }
+    points
+}
+
+fn polyline_geojson<F: Fn(Point2) -> serde_json::Value>(
+    points: &[Point2],
+    closed: bool,
+    point: &F,
+) -> serde_json::Value {
+    let coords = points.iter().copied().map(point).collect::<Vec<_>>();
+    if closed && coords.len() >= 3 {
+        serde_json::json!({"type":"Polygon","coordinates":[close_ring(coords)]})
+    } else {
+        serde_json::json!({"type":"LineString","coordinates":coords})
+    }
+}
+
 fn write_json_to_cad(input: &Path, output_base: &Path) -> Result<usize, Box<dyn Error>> {
-    let document = read_roundtrip_json(input)?;
+    let (document, source_file) = read_roundtrip_json(input)?;
     let entity_count = document.entity_count();
 
     let dxf_output = with_extension(output_base, "dxf");
@@ -494,14 +656,28 @@ fn write_json_to_cad(input: &Path, output_base: &Path) -> Result<usize, Box<dyn 
     ensure_parent_dir(&dxf_output)?;
     ensure_parent_dir(&dwg_output)?;
 
-    DxfWriter::new(&document).write_to_file(&dxf_output)?;
-    if document.version == DxfVersion::Unknown {
+    let exact_source = source_file.as_ref();
+    let source_bytes = exact_source
+        .map(EmbeddedSource::decode_verified)
+        .transpose()?;
+    let source_extension = exact_source.map(|source| source.extension.as_str());
+
+    if source_extension == Some("dxf") {
+        fs::write(&dxf_output, source_bytes.as_ref().unwrap())?;
+    } else {
+        DxfWriter::new(&document).write_to_file(&dxf_output)?;
+    }
+    if source_extension != Some("dxf") && document.version == DxfVersion::Unknown {
         repair_dxf_version_header(&dxf_output, DxfVersion::AC1012)?;
     }
 
-    let mut dwg_document = document.clone();
-    dwg_document.version = normalize_output_version(dwg_document.version);
-    DwgWriter::write_to_file(&dwg_output, &dwg_document)?;
+    if source_extension == Some("dwg") {
+        fs::write(&dwg_output, source_bytes.as_ref().unwrap())?;
+    } else {
+        let mut dwg_document = document.clone();
+        dwg_document.version = normalize_output_version(dwg_document.version);
+        DwgWriter::write_to_file(&dwg_output, &dwg_document)?;
+    }
 
     Ok(entity_count)
 }
@@ -518,7 +694,11 @@ fn normalize_output_version(version: DxfVersion) -> DxfVersion {
 
 fn repair_dxf_version_header(path: &Path, version: DxfVersion) -> Result<(), Box<dyn Error>> {
     let contents = fs::read_to_string(path)?;
-    let line_ending = if contents.contains("\r\n") { "\r\n" } else { "\n" };
+    let line_ending = if contents.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut lines = contents.lines().map(str::to_owned).collect::<Vec<_>>();
 
     for index in 0..lines.len().saturating_sub(3) {
@@ -535,19 +715,842 @@ fn repair_dxf_version_header(path: &Path, version: DxfVersion) -> Result<(), Box
     Ok(())
 }
 
-fn read_roundtrip_json(path: &Path) -> Result<CadDocument, Box<dyn Error>> {
+fn read_roundtrip_json(
+    path: &Path,
+) -> Result<(CadDocument, Option<EmbeddedSource>), Box<dyn Error>> {
     let reader = BufReader::new(File::open(path)?);
-    serde_json::from_reader(reader).map_err(|source| {
+    let value: serde_json::Value = serde_json::from_reader(reader).map_err(|source| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "failed to parse {} as roundtrip CAD JSON: {}. Use `to-json --json-kind roundtrip` when you need reverse conversion.",
+                "failed to parse {} as reversible CAD JSON: {}. Use `cad2json --json-kind queryable` or `roundtrip` when you need reverse conversion.",
                 path.display(),
                 source
             ),
         )
-        .into()
-    })
+    })?;
+
+    // Queryable documents wrap the original library document alongside derived
+    // indexes. Keep accepting the original bare CadDocument JSON for backwards
+    // compatibility with existing archives.
+    let (document_value, source_file) =
+        match value.get("format").and_then(serde_json::Value::as_str) {
+            Some("cad-exchange") => {
+                let version = value
+                    .get("schema_version")
+                    .and_then(serde_json::Value::as_u64);
+                if version != Some(1) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("unsupported cad-exchange schema version: {version:?}"),
+                    )
+                    .into());
+                }
+                let document_value = value.get("document").cloned().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "queryable CAD JSON is missing its `document` field",
+                    )
+                })?;
+                let source_file: Option<EmbeddedSource> = value
+                    .get("source_file")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?;
+                (document_value, source_file)
+            }
+            Some(other) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unsupported CAD JSON format: {other}"),
+                )
+                .into());
+            }
+            None if value.get("type").and_then(serde_json::Value::as_str)
+                == Some("FeatureCollection") =>
+            {
+                let cad = value.get("cad").ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "GeoJSON FeatureCollection has no reversible `cad` member",
+                    )
+                })?;
+                if cad.get("format").and_then(serde_json::Value::as_str) != Some("cad-geojson")
+                    || cad
+                        .get("schema_version")
+                        .and_then(serde_json::Value::as_u64)
+                        != Some(1)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unsupported cad-geojson schema",
+                    )
+                    .into());
+                }
+                let document_value = cad.get("document").cloned().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "GeoJSON CAD member is missing `document`",
+                    )
+                })?;
+                let source_file = cad
+                    .get("source_file")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?;
+                (document_value, source_file)
+            }
+            None => (value, None),
+        };
+
+    let document = serde_json::from_value(document_value).map_err(|source| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid CAD document JSON: {source}"),
+        )
+    })?;
+    Ok((document, source_file))
+}
+
+#[derive(Serialize)]
+struct QueryableOutput<'a> {
+    format: &'static str,
+    schema_version: u32,
+    source: String,
+    source_file: EmbeddedSource,
+    document: &'a CadDocument,
+    entities: &'a [SceneEntity],
+    bounds: Option<&'a Bounds2D>,
+    spatial_audit: SpatialAudit,
+    layer_semantics: BTreeMap<String, LayerMeaning>,
+    indexes: QueryIndexes,
+}
+
+#[derive(Serialize)]
+struct SpatialAudit {
+    status: &'static str,
+    insert_count: usize,
+    resolved_block_count: usize,
+    unresolved_block_count: usize,
+    empty_block_definition_insert_count: usize,
+    nested_insert_count: usize,
+    unresolved_nested_reference_count: usize,
+    unsupported_source_entity_count: usize,
+    inserts_without_geometry_bounds: usize,
+    xrefs: Vec<XrefAudit>,
+    block_instance_bounds: Vec<BlockInstanceBounds>,
+    note: &'static str,
+}
+
+#[derive(Serialize)]
+struct BlockInstanceBounds {
+    insert_handle: String,
+    block_name: String,
+    column: u16,
+    row: u16,
+    source_entity_count: usize,
+    bounds: Bounds2D,
+    quality: &'static str,
+    bounds_method: &'static str,
+}
+
+#[derive(Serialize)]
+struct XrefAudit {
+    block_name: String,
+    path: String,
+    flags_indicate_xref: bool,
+    external_file_found: bool,
+}
+
+#[derive(Serialize)]
+struct LayerMeaning {
+    meaning: Option<&'static str>,
+    rule: Option<&'static str>,
+    confidence: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EmbeddedSource {
+    filename: String,
+    extension: String,
+    encoding: String,
+    checksum: String,
+    data: String,
+}
+
+impl EmbeddedSource {
+    fn read(path: &Path) -> Result<Self, Box<dyn Error>> {
+        let bytes = fs::read(path)?;
+        let extension = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        Ok(Self {
+            filename: path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or("drawing")
+                .to_owned(),
+            extension,
+            encoding: "base64".to_owned(),
+            checksum: format!("fnv1a64:{:016x}", fnv1a64(&bytes)),
+            data: encode_base64(&bytes),
+        })
+    }
+
+    fn decode_verified(&self) -> Result<Vec<u8>, std::io::Error> {
+        if self.encoding != "base64" || !matches!(self.extension.as_str(), "dxf" | "dwg") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unsupported embedded CAD source encoding or extension",
+            ));
+        }
+        let bytes = decode_base64(&self.data)?;
+        let expected = format!("fnv1a64:{:016x}", fnv1a64(&bytes));
+        if self.checksum != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "embedded CAD source checksum does not match",
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = *chunk.get(1).unwrap_or(&0);
+        let third = *chunk.get(2).unwrap_or(&0);
+        output.push(TABLE[(first >> 2) as usize] as char);
+        output.push(TABLE[(((first & 0x03) << 4) | (second >> 4)) as usize] as char);
+        output.push(if chunk.len() > 1 {
+            TABLE[(((second & 0x0f) << 2) | (third >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        output.push(if chunk.len() > 2 {
+            TABLE[(third & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    output
+}
+
+fn decode_base64(encoded: &str) -> Result<Vec<u8>, std::io::Error> {
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let bytes = encoded.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "embedded base64 source has an invalid length",
+        ));
+    }
+    let mut output = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (index, chunk) in bytes.chunks_exact(4).enumerate() {
+        let final_chunk = index + 1 == bytes.len() / 4;
+        let a = value(chunk[0]);
+        let b = value(chunk[1]);
+        let c = if chunk[2] == b'=' {
+            None
+        } else {
+            value(chunk[2])
+        };
+        let d = if chunk[3] == b'=' {
+            None
+        } else {
+            value(chunk[3])
+        };
+        let (Some(a), Some(b)) = (a, b) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "embedded base64 source contains invalid padding or characters",
+            ));
+        };
+        if (!final_chunk && (c.is_none() || d.is_none())) || (c.is_none() && d.is_some()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "embedded base64 source has invalid padding",
+            ));
+        }
+        output.push((a << 2) | (b >> 4));
+        if let Some(c) = c {
+            output.push((b << 4) | (c >> 2));
+            if let Some(d) = d {
+                output.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(output)
+}
+
+#[derive(Serialize)]
+struct QueryIndexes {
+    by_handle: BTreeMap<String, usize>,
+    by_layer: BTreeMap<String, Vec<usize>>,
+    by_block: BTreeMap<String, Vec<usize>>,
+    by_type: BTreeMap<String, Vec<usize>>,
+    text_exact: BTreeMap<String, Vec<usize>>,
+    text_tokens: BTreeMap<String, Vec<usize>>,
+    bounds_by_entity: BTreeMap<usize, Bounds2D>,
+}
+
+fn build_queryable_output<'a>(
+    document: &'a CadDocument,
+    extracted: &'a ExtractedDrawing,
+    source_file: EmbeddedSource,
+) -> QueryableOutput<'a> {
+    let mut by_type: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut text_exact: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut text_tokens: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut bounds_by_entity = BTreeMap::new();
+
+    for entity in &extracted.entities {
+        by_type
+            .entry(entity.entity_type.clone())
+            .or_default()
+            .push(entity.id);
+
+        let mut entity_bounds: Option<Bounds2D> = None;
+        entity.geometry.visit_points(|point| {
+            if let Some(bounds) = entity_bounds.as_mut() {
+                bounds.include_point(point);
+            } else {
+                entity_bounds = Some(Bounds2D::from_point(point));
+            }
+        });
+        if let Some(bounds) = entity_bounds {
+            bounds_by_entity.insert(entity.id, bounds);
+        }
+
+        if let SceneGeometry::Text { payload, .. } = &entity.geometry {
+            let normalized = payload.value.to_lowercase();
+            text_exact
+                .entry(normalized.clone())
+                .or_default()
+                .push(entity.id);
+            let mut entity_tokens = std::collections::BTreeSet::new();
+            for word in normalized.split_whitespace() {
+                for token in word.split(|ch: char| !ch.is_alphanumeric()) {
+                    if !token.is_empty() {
+                        entity_tokens.insert(token.to_owned());
+                    }
+                }
+                // Index adjacent Unicode character pairs so CJK text can be
+                // searched without whitespace-delimited words.
+                let characters: Vec<char> = word.chars().collect();
+                for pair in characters.windows(2) {
+                    entity_tokens.insert(pair.iter().copied().collect::<String>());
+                }
+            }
+            for token in entity_tokens {
+                text_tokens.entry(token).or_default().push(entity.id);
+            }
+        }
+    }
+
+    let inserts: Vec<_> = document
+        .entities()
+        .filter_map(|entity| {
+            if let EntityType::Insert(insert) = entity {
+                Some(insert)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let insert_arrays: BTreeMap<u64, (u16, u16, f64, f64)> = inserts
+        .iter()
+        .map(|insert| {
+            (
+                insert.common.handle.value(),
+                (
+                    insert.column_count.max(1),
+                    insert.row_count.max(1),
+                    insert.column_spacing,
+                    insert.row_spacing,
+                ),
+            )
+        })
+        .collect();
+    let block_names: std::collections::BTreeSet<&str> = document
+        .block_records
+        .iter()
+        .map(|block| block.name.as_str())
+        .collect();
+    let block_bases: BTreeMap<String, Point2> = document
+        .entities()
+        .filter_map(|entity| {
+            if let EntityType::Block(block) = entity {
+                Some((
+                    block.name.clone(),
+                    Point2::new(block.base_point.x, block.base_point.y),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let block_members: BTreeMap<String, Vec<&SceneEntity>> = {
+        let mut members: BTreeMap<String, Vec<&SceneEntity>> = BTreeMap::new();
+        for entity in &extracted.entities {
+            if let Some(name) = &entity.block_name {
+                members.entry(name.clone()).or_default().push(entity);
+            }
+        }
+        members
+    };
+    let mut block_instance_bounds = Vec::new();
+    let mut nested_insert_count = 0;
+    let mut unresolved_nested_reference_count = 0;
+    let mut unsupported_source_entity_count = 0;
+    let mut inserts_without_geometry_bounds = 0;
+    for entity in &extracted.entities {
+        let SceneGeometry::Insert {
+            block_name,
+            transform,
+        } = &entity.geometry
+        else {
+            continue;
+        };
+        let (columns, rows, column_spacing, row_spacing) = insert_arrays
+            .get(&entity.handle)
+            .copied()
+            .unwrap_or((1, 1, 0.0, 0.0));
+        let Some(children) = block_members.get(block_name) else {
+            inserts_without_geometry_bounds += 1;
+            push_insert_anchor_bounds(
+                &mut block_instance_bounds,
+                entity.handle,
+                block_name,
+                transform,
+                columns,
+                rows,
+                column_spacing,
+                row_spacing,
+            );
+            continue;
+        };
+        let base = block_bases
+            .get(block_name)
+            .copied()
+            .unwrap_or(Point2::new(0.0, 0.0));
+        let mut recursion_stack = std::collections::BTreeSet::new();
+        let local_points = collect_block_points(
+            block_name,
+            &block_members,
+            &block_bases,
+            &insert_arrays,
+            &mut recursion_stack,
+            0,
+            &mut nested_insert_count,
+            &mut unresolved_nested_reference_count,
+            &mut unsupported_source_entity_count,
+        );
+        if local_points.is_empty() {
+            inserts_without_geometry_bounds += 1;
+            push_insert_anchor_bounds(
+                &mut block_instance_bounds,
+                entity.handle,
+                block_name,
+                transform,
+                columns,
+                rows,
+                column_spacing,
+                row_spacing,
+            );
+            continue;
+        }
+        for column in 0..columns {
+            for row in 0..rows {
+                let mut instance_bounds: Option<Bounds2D> = None;
+                for point in &local_points {
+                    let translated = Point2::new(point.x - base.x, point.y - base.y);
+                    let rotated = transform_block_point(
+                        translated,
+                        transform.position,
+                        transform.scale_x,
+                        transform.scale_y,
+                        transform.rotation,
+                    );
+                    let array_offset = transform_block_point(
+                        Point2::new(column as f64 * column_spacing, row as f64 * row_spacing),
+                        Point2::new(0.0, 0.0),
+                        1.0,
+                        1.0,
+                        transform.rotation,
+                    );
+                    let world = Point2::new(rotated.x + array_offset.x, rotated.y + array_offset.y);
+                    if let Some(bounds) = instance_bounds.as_mut() {
+                        bounds.include_point(world);
+                    } else {
+                        instance_bounds = Some(Bounds2D::from_point(world));
+                    }
+                }
+                if let Some(bounds) = instance_bounds {
+                    block_instance_bounds.push(BlockInstanceBounds {
+                        insert_handle: format!("{:X}", entity.handle),
+                        block_name: block_name.clone(),
+                        column,
+                        row,
+                        source_entity_count: children.len(),
+                        bounds,
+                        quality: "conservative_geometry_bounds",
+                        bounds_method:
+                            "transformed local geometry bounds; conservative for curved entities",
+                    });
+                }
+            }
+        }
+    }
+    let xrefs: Vec<XrefAudit> = document
+        .block_records
+        .iter()
+        .filter_map(|block| {
+            if block.xref_path.is_empty() {
+                return None;
+            }
+            let normalized_xref_path = block.xref_path.replace('\\', "/");
+            let external_path = Path::new(&normalized_xref_path);
+            let external_file_found = external_path.is_file()
+                || extracted
+                    .source_path
+                    .parent()
+                    .is_some_and(|parent| parent.join(external_path).is_file());
+            Some(XrefAudit {
+                block_name: block.name.clone(),
+                path: block.xref_path.clone(),
+                flags_indicate_xref: block.flags.is_xref
+                    || block.flags.is_xref_overlay
+                    || block.flags.is_external,
+                external_file_found,
+            })
+        })
+        .collect();
+    let layer_semantics = extracted
+        .layers
+        .keys()
+        .map(|name| (name.clone(), interpret_layer_name(name)))
+        .collect();
+    QueryableOutput {
+        format: "cad-exchange",
+        schema_version: 1,
+        source: extracted.source_path.display().to_string(),
+        source_file,
+        document,
+        entities: &extracted.entities,
+        bounds: extracted.bounds.as_ref(),
+        spatial_audit: SpatialAudit {
+            status: if xrefs.iter().any(|xref| !xref.external_file_found)
+                || inserts_without_geometry_bounds > 0
+                || unresolved_nested_reference_count > 0
+                || unsupported_source_entity_count > 0
+            {
+                "incomplete"
+            } else {
+                "world_space_instance_bounds_computed"
+            },
+            insert_count: inserts.len(),
+            resolved_block_count: inserts
+                .iter()
+                .filter(|insert| block_names.contains(insert.block_name.as_str()))
+                .count(),
+            unresolved_block_count: inserts
+                .iter()
+                .filter(|insert| !block_names.contains(insert.block_name.as_str()))
+                .count(),
+            empty_block_definition_insert_count: inserts
+                .iter()
+                .filter(|insert| {
+                    block_names.contains(insert.block_name.as_str())
+                        && !block_members
+                            .get(insert.block_name.as_str())
+                            .is_some_and(|members| !members.is_empty())
+                })
+                .count(),
+            nested_insert_count,
+            unresolved_nested_reference_count,
+            unsupported_source_entity_count,
+            inserts_without_geometry_bounds,
+            xrefs,
+            block_instance_bounds,
+            note: "Instance bounds recursively apply block base points, INSERT transforms, and MINSERT row/column offsets. Curved geometry bounds are conservative. Missing block definitions and external XREF files remain unresolved.",
+        },
+        layer_semantics,
+        indexes: QueryIndexes {
+            by_handle: extracted
+                .entity_by_handle
+                .iter()
+                .map(|(handle, id)| (format!("{handle:X}"), *id))
+                .collect(),
+            by_layer: extracted.layer_index.clone(),
+            by_block: extracted.block_index.clone(),
+            by_type,
+            text_exact,
+            text_tokens,
+            bounds_by_entity,
+        },
+    }
+}
+
+fn push_insert_anchor_bounds(
+    output: &mut Vec<BlockInstanceBounds>,
+    insert_handle: u64,
+    block_name: &str,
+    transform: &cad_extraction::extraction::models::InsertTransform,
+    columns: u16,
+    rows: u16,
+    column_spacing: f64,
+    row_spacing: f64,
+) {
+    for column in 0..columns {
+        for row in 0..rows {
+            let offset = transform_block_point(
+                Point2::new(column as f64 * column_spacing, row as f64 * row_spacing),
+                Point2::new(0.0, 0.0),
+                1.0,
+                1.0,
+                transform.rotation,
+            );
+            let anchor = Point2::new(
+                transform.position.x + offset.x,
+                transform.position.y + offset.y,
+            );
+            output.push(BlockInstanceBounds {
+                insert_handle: format!("{insert_handle:X}"),
+                block_name: block_name.to_owned(),
+                column,
+                row,
+                source_entity_count: 0,
+                bounds: Bounds2D::from_point(anchor),
+                quality: "insert_anchor_only",
+                bounds_method: "INSERT position; definition geometry unavailable",
+            });
+        }
+    }
+}
+
+fn transform_block_point(
+    point: Point2,
+    insertion: Point2,
+    scale_x: f64,
+    scale_y: f64,
+    rotation: f64,
+) -> Point2 {
+    let (sin, cos) = rotation.sin_cos();
+    Point2::new(
+        insertion.x + point.x * scale_x * cos - point.y * scale_y * sin,
+        insertion.y + point.x * scale_x * sin + point.y * scale_y * cos,
+    )
+}
+
+fn collect_block_points(
+    block_name: &str,
+    members: &BTreeMap<String, Vec<&SceneEntity>>,
+    bases: &BTreeMap<String, Point2>,
+    arrays: &BTreeMap<u64, (u16, u16, f64, f64)>,
+    stack: &mut std::collections::BTreeSet<String>,
+    depth: usize,
+    nested_count: &mut usize,
+    unresolved_count: &mut usize,
+    unsupported_count: &mut usize,
+) -> Vec<Point2> {
+    if depth >= 64 || !stack.insert(block_name.to_owned()) {
+        *unresolved_count += 1;
+        return Vec::new();
+    }
+    let mut points = Vec::new();
+    if let Some(entities) = members.get(block_name) {
+        for entity in entities {
+            let nested_name = match &entity.geometry {
+                SceneGeometry::Insert { block_name, .. } => Some(block_name.as_str()),
+                SceneGeometry::Dimension { block_name, .. } => Some(block_name.as_str()),
+                SceneGeometry::Unsupported { .. } => {
+                    *unsupported_count += 1;
+                    None
+                }
+                _ => None,
+            };
+            if let Some(nested_name) = nested_name {
+                *nested_count += 1;
+                let Some((child_x, child_y, child_rotation, position)) = (match &entity.geometry {
+                    SceneGeometry::Insert { transform, .. } => Some((
+                        transform.scale_x,
+                        transform.scale_y,
+                        transform.rotation,
+                        transform.position,
+                    )),
+                    SceneGeometry::Dimension { transform, .. } => Some((
+                        transform.scale_x,
+                        transform.scale_y,
+                        transform.rotation,
+                        transform.position,
+                    )),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let child_points = collect_block_points(
+                    nested_name,
+                    members,
+                    bases,
+                    arrays,
+                    stack,
+                    depth + 1,
+                    nested_count,
+                    unresolved_count,
+                    unsupported_count,
+                );
+                if child_points.is_empty() {
+                    *unresolved_count += 1;
+                    continue;
+                }
+                let base = bases
+                    .get(nested_name)
+                    .copied()
+                    .unwrap_or(Point2::new(0.0, 0.0));
+                let (columns, rows, column_spacing, row_spacing) = arrays
+                    .get(&entity.handle)
+                    .copied()
+                    .unwrap_or((1, 1, 0.0, 0.0));
+                for column in 0..columns {
+                    for row in 0..rows {
+                        let offset = transform_block_point(
+                            Point2::new(column as f64 * column_spacing, row as f64 * row_spacing),
+                            Point2::new(0.0, 0.0),
+                            1.0,
+                            1.0,
+                            child_rotation,
+                        );
+                        for point in &child_points {
+                            let transformed = transform_block_point(
+                                Point2::new(point.x - base.x, point.y - base.y),
+                                position,
+                                child_x,
+                                child_y,
+                                child_rotation,
+                            );
+                            points.push(Point2::new(
+                                transformed.x + offset.x,
+                                transformed.y + offset.y,
+                            ));
+                        }
+                    }
+                }
+            } else {
+                entity.geometry.visit_points(|point| points.push(point));
+            }
+        }
+    } else {
+        *unresolved_count += 1;
+    }
+    stack.remove(block_name);
+    points
+}
+
+fn interpret_layer_name(name: &str) -> LayerMeaning {
+    // AIA-style discipline/function codes provide a candidate interpretation;
+    // preserve uncertainty because project-specific suffixes vary.
+    let upper = name.to_ascii_uppercase();
+    let candidate = if upper.starts_with("A-WALL") {
+        Some(("Architectural walls", "AIA-style A-WALL prefix"))
+    } else if upper.starts_with("A-DOOR") {
+        Some(("Architectural doors", "AIA-style A-DOOR prefix"))
+    } else if upper.starts_with("A-WIND") {
+        Some(("Architectural windows", "AIA-style A-WIND prefix"))
+    } else if upper.starts_with("A-ANNO") {
+        Some(("Architectural annotation", "AIA-style A-ANNO prefix"))
+    } else if upper.starts_with("S-") {
+        Some(("Structural discipline", "AIA-style S- discipline prefix"))
+    } else if upper.starts_with("M-") {
+        Some(("Mechanical discipline", "AIA-style M- discipline prefix"))
+    } else if upper.starts_with("E-") {
+        Some(("Electrical discipline", "AIA-style E- discipline prefix"))
+    } else if upper.starts_with("P-") {
+        Some(("Plumbing discipline", "AIA-style P- discipline prefix"))
+    } else if upper.starts_with("C-") {
+        Some(("Civil discipline", "AIA-style C- discipline prefix"))
+    } else {
+        None
+    }
+    .or_else(|| {
+        let rules: &[(&str, &str, &str)] = &[
+            ("水体", "Water feature", "Chinese 水体 token"),
+            ("等深线", "Bathymetric contour", "Chinese 等深线 token"),
+            ("等高线", "Elevation contour", "Chinese 等高线 token"),
+            ("停车", "Parking", "Chinese 停车 token"),
+            ("乔木", "Trees", "Chinese 乔木 token"),
+            ("灌木", "Shrubs", "Chinese 灌木 token"),
+            ("铺地", "Paving", "Chinese 铺地 token"),
+            ("绿地", "Landscape planting", "Chinese 绿地 token"),
+            ("道路", "Roadway", "Chinese 道路 token"),
+            ("车道", "Roadway", "Chinese 车道 token"),
+            ("污水", "Wastewater", "Chinese 污水 token"),
+            ("雨水", "Stormwater", "Chinese 雨水 token"),
+            ("雨水口", "Stormwater inlet", "Chinese 雨水口 token"),
+            ("文字", "Text/annotation", "Chinese 文字 token"),
+            ("标注", "Text/annotation", "Chinese 标注 token"),
+            ("标识", "Signage", "Chinese 标识 token"),
+            ("照明", "Lighting", "Chinese 照明 token"),
+            ("灯", "Lighting", "Chinese 灯 token"),
+            ("围墙", "Fence/wall", "Chinese 围墙 token"),
+            ("轴线", "Axis/grid", "Chinese 轴线 token"),
+            ("红线", "Site boundary/control line", "Chinese 红线 token"),
+            ("地块", "Parcel/site boundary", "Chinese 地块 token"),
+            ("楼梯", "Stairs", "Chinese 楼梯 token"),
+            ("门", "Doors", "Chinese 门 token"),
+            ("窗", "Windows", "Chinese 窗 token"),
+            ("柱", "Columns", "Chinese 柱 token"),
+            ("填充", "Hatch/fill", "Chinese 填充 token"),
+            ("A-DOOR", "Architectural doors", "AIA-style A-DOOR token"),
+            ("A-WIND", "Architectural windows", "AIA-style A-WIND token"),
+            ("A-COLU", "Architectural columns", "AIA-style A-COLU token"),
+            (
+                "A-FLOR-STRS",
+                "Architectural stairs",
+                "AIA-style A-FLOR-STRS token",
+            ),
+        ];
+        rules
+            .iter()
+            .find(|(token, _, _)| upper.contains(&token.to_ascii_uppercase()))
+            .map(|(_, meaning, rule)| (*meaning, *rule))
+    });
+    match candidate {
+        Some((meaning, rule)) => LayerMeaning {
+            meaning: Some(meaning),
+            rule: Some(rule),
+            confidence: "candidate",
+        },
+        None => LayerMeaning {
+            meaning: None,
+            rule: None,
+            confidence: "unmapped",
+        },
+    }
 }
 
 fn sniff_dxf_header_version(path: &Path) -> Result<Option<String>, Box<dyn Error>> {
@@ -587,7 +1590,11 @@ fn sniff_dxf_header_version(path: &Path) -> Result<Option<String>, Box<dyn Error
     Ok(None)
 }
 
-fn write_json_value<T: Serialize>(path: &Path, value: &T, pretty: bool) -> Result<(), Box<dyn Error>> {
+fn write_json_value<T: Serialize>(
+    path: &Path,
+    value: &T,
+    pretty: bool,
+) -> Result<(), Box<dyn Error>> {
     ensure_parent_dir(path)?;
     let file = File::create(path)?;
 
@@ -661,7 +1668,11 @@ fn has_allowed_extension(path: &Path, allowed_extensions: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn resolve_json_output_path(input: &Path, requested_output: Option<&Path>, is_batch: bool) -> PathBuf {
+fn resolve_json_output_path(
+    input: &Path,
+    requested_output: Option<&Path>,
+    is_batch: bool,
+) -> PathBuf {
     let default_name = json_file_name_for(input);
 
     if is_batch {
@@ -677,7 +1688,11 @@ fn resolve_json_output_path(input: &Path, requested_output: Option<&Path>, is_ba
     }
 }
 
-fn resolve_cad_output_base(input: &Path, requested_output: Option<&Path>, is_batch: bool) -> PathBuf {
+fn resolve_cad_output_base(
+    input: &Path,
+    requested_output: Option<&Path>,
+    is_batch: bool,
+) -> PathBuf {
     let default_stem = file_stem_or_default(input);
 
     if is_batch {
@@ -753,8 +1768,10 @@ fn build_semantic_diff_report(
     let left_snapshot = build_semantic_snapshot(left);
     let right_snapshot = build_semantic_snapshot(right);
 
-    let layer_differences = diff_count_maps(&left_snapshot.layer_counts, &right_snapshot.layer_counts);
-    let block_differences = diff_count_maps(&left_snapshot.block_counts, &right_snapshot.block_counts);
+    let layer_differences =
+        diff_count_maps(&left_snapshot.layer_counts, &right_snapshot.layer_counts);
+    let block_differences =
+        diff_count_maps(&left_snapshot.block_counts, &right_snapshot.block_counts);
     let entity_type_differences = diff_count_maps(
         &left_snapshot.entity_type_counts,
         &right_snapshot.entity_type_counts,
@@ -763,24 +1780,44 @@ fn build_semantic_diff_report(
         &left_snapshot.entity_fingerprints,
         &right_snapshot.entity_fingerprints,
     );
+    let all_handle_differences = diff_count_maps(
+        &left_snapshot.entity_handle_counts,
+        &right_snapshot.entity_handle_counts,
+    );
     let fingerprint_differences = all_fingerprint_differences
         .iter()
         .take(detail_limit)
         .cloned()
         .collect::<Vec<_>>();
-    let omitted_fingerprint_differences =
-        all_fingerprint_differences.len().saturating_sub(fingerprint_differences.len());
+    let handle_differences = all_handle_differences
+        .iter()
+        .take(detail_limit)
+        .cloned()
+        .collect::<Vec<_>>();
+    let omitted_fingerprint_differences = all_fingerprint_differences
+        .len()
+        .saturating_sub(fingerprint_differences.len());
+    let omitted_handle_differences = all_handle_differences
+        .len()
+        .saturating_sub(handle_differences.len());
 
     let bounds_equal = left_snapshot.bounds == right_snapshot.bounds;
     let layer_counts_equal = layer_differences.is_empty();
     let block_counts_equal = block_differences.is_empty();
     let entity_type_counts_equal = entity_type_differences.is_empty();
     let entity_fingerprints_equal = all_fingerprint_differences.is_empty();
+    let entity_handles_preserved = all_handle_differences.is_empty()
+        && left_snapshot.entities_without_handles == 0
+        && right_snapshot.entities_without_handles == 0
+        && left_snapshot.duplicate_entity_handles == 0
+        && right_snapshot.duplicate_entity_handles == 0;
     let equivalent = left_snapshot.renderable_entities == right_snapshot.renderable_entities
         && bounds_equal
         && layer_counts_equal
+        && block_counts_equal
         && entity_type_counts_equal
-        && entity_fingerprints_equal;
+        && entity_fingerprints_equal
+        && entity_handles_preserved;
 
     SemanticDiffReport {
         left_path: left.source_path.display().to_string(),
@@ -793,11 +1830,14 @@ fn build_semantic_diff_report(
         block_counts_equal,
         entity_type_counts_equal,
         entity_fingerprints_equal,
+        entity_handles_preserved,
         layer_differences,
         block_differences,
         entity_type_differences,
         fingerprint_differences,
         omitted_fingerprint_differences,
+        handle_differences,
+        omitted_handle_differences,
     }
 }
 
@@ -806,13 +1846,21 @@ fn build_semantic_snapshot(drawing: &ExtractedDrawing) -> SemanticSnapshot {
     let mut block_counts = BTreeMap::new();
     let mut entity_type_counts = BTreeMap::new();
     let mut entity_fingerprints = BTreeMap::new();
+    let mut entity_handle_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut entities_without_handles = 0usize;
     let normalized_layout_blocks = normalized_layout_blocks(drawing);
 
     for entity in &drawing.entities {
+        if entity.handle == 0 {
+            entities_without_handles += 1;
+        } else {
+            *entity_handle_counts
+                .entry(format!("{:X}", entity.handle))
+                .or_insert(0) += 1;
+        }
         if !is_comparable_entity(entity) {
             continue;
         }
-
         *layer_counts.entry(entity.layer_name.clone()).or_insert(0) += 1;
         let normalized_block_name =
             normalized_block_name(entity.block_name.as_deref(), &normalized_layout_blocks);
@@ -829,6 +1877,10 @@ fn build_semantic_snapshot(drawing: &ExtractedDrawing) -> SemanticSnapshot {
             ))
             .or_insert(0) += 1;
     }
+    let duplicate_entity_handles = entity_handle_counts
+        .values()
+        .map(|count| (*count).saturating_sub(1usize))
+        .sum();
 
     SemanticSnapshot {
         total_entities: drawing.stats.total_entities,
@@ -839,6 +1891,9 @@ fn build_semantic_snapshot(drawing: &ExtractedDrawing) -> SemanticSnapshot {
         block_counts,
         entity_type_counts,
         entity_fingerprints,
+        entity_handle_counts,
+        entities_without_handles,
+        duplicate_entity_handles,
     }
 }
 
@@ -919,7 +1974,10 @@ fn is_comparable_entity(entity: &SceneEntity) -> bool {
     !matches!(entity.geometry, SceneGeometry::Unsupported { .. })
 }
 
-fn semantic_entity_fingerprint(entity: &SceneEntity, _normalized_block_name: Option<&str>) -> String {
+fn semantic_entity_fingerprint(
+    entity: &SceneEntity,
+    _normalized_block_name: Option<&str>,
+) -> String {
     format!(
         "type={}|layer={}|style={}|geometry={}",
         entity.entity_type,
@@ -1060,7 +2118,11 @@ fn geometry_key(geometry: &SceneGeometry) -> String {
         SceneGeometry::Hatch { paths, solid_fill } => format!(
             "Hatch(solid_fill={},paths=[{}])",
             solid_fill,
-            paths.iter().map(hatch_path_key).collect::<Vec<_>>().join(",")
+            paths
+                .iter()
+                .map(hatch_path_key)
+                .collect::<Vec<_>>()
+                .join(",")
         ),
         SceneGeometry::Text { position, payload } => format!(
             "Text(position={},value={},height={},rotation={})",
@@ -1235,39 +2297,55 @@ fn print_semantic_diff_report(report: &SemanticDiffReport) {
         report.right.ignored_entities
     );
     println!(
-        "Checks: bounds={} layers={} blocks={} entity_types={} fingerprints={}",
+        "Checks: bounds={} layers={} blocks={} entity_types={} fingerprints={} handles={}",
         report.bounds_equal,
         report.layer_counts_equal,
         report.block_counts_equal,
         report.entity_type_counts_equal,
-        report.entity_fingerprints_equal
+        report.entity_fingerprints_equal,
+        report.entity_handles_preserved
     );
 
     if !report.layer_differences.is_empty() {
         println!("Layer differences:");
         for diff in &report.layer_differences {
-            println!("  {}: left={} right={}", diff.key, diff.left_count, diff.right_count);
+            println!(
+                "  {}: left={} right={}",
+                diff.key, diff.left_count, diff.right_count
+            );
         }
     }
 
     if !report.block_differences.is_empty() {
         println!("Block differences:");
         for diff in &report.block_differences {
-            println!("  {}: left={} right={}", diff.key, diff.left_count, diff.right_count);
+            println!(
+                "  {}: left={} right={}",
+                diff.key, diff.left_count, diff.right_count
+            );
         }
     }
 
     if !report.entity_type_differences.is_empty() {
         println!("Entity type differences:");
         for diff in &report.entity_type_differences {
-            println!("  {}: left={} right={}", diff.key, diff.left_count, diff.right_count);
+            println!(
+                "  {}: left={} right={}",
+                diff.key, diff.left_count, diff.right_count
+            );
         }
     }
 
     if !report.fingerprint_differences.is_empty() {
-        println!("Fingerprint differences (showing {}):", report.fingerprint_differences.len());
+        println!(
+            "Fingerprint differences (showing {}):",
+            report.fingerprint_differences.len()
+        );
         for diff in &report.fingerprint_differences {
-            println!("  left={} right={} | {}", diff.left_count, diff.right_count, diff.key);
+            println!(
+                "  left={} right={} | {}",
+                diff.left_count, diff.right_count, diff.key
+            );
         }
         if report.omitted_fingerprint_differences > 0 {
             println!(
@@ -1276,10 +2354,36 @@ fn print_semantic_diff_report(report: &SemanticDiffReport) {
             );
         }
     }
+
+    if !report.handle_differences.is_empty() {
+        println!(
+            "Handle differences (showing {}):",
+            report.handle_differences.len()
+        );
+        for diff in &report.handle_differences {
+            println!(
+                "  {}: left={} right={}",
+                diff.key, diff.left_count, diff.right_count
+            );
+        }
+        if report.omitted_handle_differences > 0 {
+            println!(
+                "  ... {} additional handle differences omitted",
+                report.omitted_handle_differences
+            );
+        }
+    }
 }
 
 fn print_roundtrip_check_report_summary(report: &SemanticDiffReport, report_path: &Path) {
-    println!("  semantic_diff: {}", if report.equivalent { "equivalent" } else { "not_equivalent" });
+    println!(
+        "  semantic_diff: {}",
+        if report.equivalent {
+            "equivalent"
+        } else {
+            "not_equivalent"
+        }
+    );
     println!("  report: {}", report_path.display());
     println!(
         "  entities: left={} right={} | renderable: left={} right={} | ignored: left={} right={}",
@@ -1291,12 +2395,13 @@ fn print_roundtrip_check_report_summary(report: &SemanticDiffReport, report_path
         report.right.ignored_entities
     );
     println!(
-        "  checks: bounds={} layers={} blocks={} entity_types={} fingerprints={}",
+        "  checks: bounds={} layers={} blocks={} entity_types={} fingerprints={} handles={}",
         report.bounds_equal,
         report.layer_counts_equal,
         report.block_counts_equal,
         report.entity_type_counts_equal,
-        report.entity_fingerprints_equal
+        report.entity_fingerprints_equal,
+        report.entity_handles_preserved
     );
 }
 
@@ -1316,12 +2421,101 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use acadrust::{EntityType, Point, entities::{Circle, Line}};
+    use acadrust::{
+        EntityType, Handle, Point,
+        entities::{Circle, Line},
+    };
     use serde_json::Value;
 
     use super::*;
-    use cad_extraction::extraction::extractor::extract_document;
 
+    #[test]
+    fn block_point_transform_applies_scale_rotation_and_translation() {
+        let point = transform_block_point(
+            Point2::new(2.0, 1.0),
+            Point2::new(10.0, 20.0),
+            2.0,
+            3.0,
+            std::f64::consts::FRAC_PI_2,
+        );
+        assert!((point.x - 7.0).abs() < 1e-9);
+        assert!((point.y - 24.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn nested_block_points_are_recursively_transformed() {
+        let style = EntityStyle {
+            color: CadColorSpec::ByLayer,
+            line_weight: CadLineWeightSpec::ByLayer,
+        };
+        let leaf = SceneEntity {
+            id: 0,
+            handle: 1,
+            owner_handle: 0,
+            entity_type: "LINE".into(),
+            layer_name: "0".into(),
+            block_name: Some("leaf".into()),
+            style,
+            geometry: SceneGeometry::Line {
+                start: Point2::new(0.0, 0.0),
+                end: Point2::new(1.0, 0.0),
+            },
+        };
+        let nested_insert = SceneEntity {
+            id: 1,
+            handle: 2,
+            owner_handle: 0,
+            entity_type: "INSERT".into(),
+            layer_name: "0".into(),
+            block_name: Some("parent".into()),
+            style,
+            geometry: SceneGeometry::Insert {
+                block_name: "leaf".into(),
+                transform: cad_extraction::extraction::models::InsertTransform {
+                    position: Point2::new(10.0, 0.0),
+                    scale_x: 2.0,
+                    scale_y: 2.0,
+                    rotation: 0.0,
+                },
+            },
+        };
+        let members = BTreeMap::from([
+            ("leaf".to_owned(), vec![&leaf]),
+            ("parent".to_owned(), vec![&nested_insert]),
+        ]);
+        let bases = BTreeMap::new();
+        let arrays = BTreeMap::new();
+        let mut stack = std::collections::BTreeSet::new();
+        let (mut nested, mut unresolved, mut unsupported) = (0, 0, 0);
+        let points = collect_block_points(
+            "parent",
+            &members,
+            &bases,
+            &arrays,
+            &mut stack,
+            0,
+            &mut nested,
+            &mut unresolved,
+            &mut unsupported,
+        );
+        assert_eq!(points, vec![Point2::new(10.0, 0.0), Point2::new(12.0, 0.0)]);
+        assert_eq!(nested, 1);
+        assert_eq!(unresolved, 0);
+        assert_eq!(unsupported, 0);
+    }
+
+    #[test]
+    fn layer_meaning_is_explicitly_candidate_or_unmapped() {
+        let aia = interpret_layer_name("A-WALL-HATCH");
+        assert_eq!(aia.meaning, Some("Architectural walls"));
+        assert_eq!(aia.confidence, "candidate");
+        let chinese_layer = interpret_layer_name("0-LA-水体");
+        assert_eq!(chinese_layer.meaning, Some("Water feature"));
+        assert_eq!(chinese_layer.confidence, "candidate");
+        let project_layer = interpret_layer_name("0-jzwp");
+        assert_eq!(project_layer.meaning, None);
+        assert_eq!(project_layer.confidence, "unmapped");
+    }
     struct TempDirGuard {
         path: PathBuf,
     }
@@ -1352,17 +2546,104 @@ mod tests {
 
         let mut document = CadDocument::new();
         document
-            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 5.0, 0.0)))
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 0.0, 0.0, 10.0, 5.0, 0.0,
+            )))
             .unwrap();
         DxfWriter::new(&document).write_to_file(&cad_path).unwrap();
 
-        let entity_count = write_cad_to_json(&cad_path, &json_path, JsonKind::Extracted, true).unwrap();
+        let entity_count =
+            write_cad_to_json(&cad_path, &json_path, JsonKind::Extracted, true).unwrap();
         assert_eq!(entity_count, 1);
 
         let value: Value = serde_json::from_reader(File::open(&json_path).unwrap()).unwrap();
         assert!(value.get("header").is_some());
         assert!(value.get("tables").is_some());
         assert!(value.get("blocks").is_some());
+    }
+
+    #[test]
+    fn geojson_exports_features_and_roundtrips_cad_document() {
+        let temp_dir = TempDirGuard::new("geojson_roundtrip");
+        let source_path = temp_dir.path.join("source.dxf");
+        let json_path = temp_dir.path.join("source.geojson");
+        let output_base = temp_dir.path.join("restored");
+        let mut document = CadDocument::new();
+        let mut line = Line::from_coords(1.0, 2.0, 0.0, 3.0, 4.0, 0.0);
+        line.common.layer = "WALLS".to_owned();
+        document.add_entity(EntityType::Line(line)).unwrap();
+        DxfWriter::new(&document)
+            .write_to_file(&source_path)
+            .unwrap();
+
+        write_cad_to_json(&source_path, &json_path, JsonKind::Geojson, true).unwrap();
+        let value: Value = serde_json::from_reader(File::open(&json_path).unwrap()).unwrap();
+        assert_eq!(value["type"], "FeatureCollection");
+        assert_eq!(value["features"][0]["geometry"]["type"], "LineString");
+        assert_eq!(value["features"][0]["properties"]["cad_layer"], "WALLS");
+        assert_eq!(value["cad"]["format"], "cad-geojson");
+
+        assert_eq!(write_json_to_cad(&json_path, &output_base).unwrap(), 1);
+        assert_eq!(
+            fs::read(&source_path).unwrap(),
+            fs::read(with_extension(&output_base, "dxf")).unwrap()
+        );
+    }
+
+    #[test]
+    fn queryable_json_indexes_entities_and_roundtrips_to_cad() {
+        let temp_dir = TempDirGuard::new("queryable_roundtrip");
+        let source_path = temp_dir.path.join("source.dxf");
+        let json_path = temp_dir.path.join("source.cad.json");
+        let output_base = temp_dir.path.join("restored");
+
+        let mut document = CadDocument::new();
+        let mut line = Line::from_coords(1.0, 2.0, 0.0, 3.0, 4.0, 0.0);
+        line.common.layer = "WALLS".to_owned();
+        document.add_entity(EntityType::Line(line)).unwrap();
+        DxfWriter::new(&document)
+            .write_to_file(&source_path)
+            .unwrap();
+
+        let count = write_cad_to_json(&source_path, &json_path, JsonKind::Queryable, true).unwrap();
+        assert_eq!(count, 1);
+
+        let value: Value = serde_json::from_reader(File::open(&json_path).unwrap()).unwrap();
+        assert_eq!(value["format"], "cad-exchange");
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["entities"].as_array().unwrap().len(), 1);
+        assert_eq!(value["indexes"]["by_layer"]["WALLS"][0], 0);
+        assert_eq!(value["indexes"]["by_type"]["LINE"][0], 0);
+        assert!(value["indexes"]["bounds_by_entity"]["0"].is_object());
+        let handle = value["entities"][0]["handle"].as_u64().unwrap();
+        assert_eq!(value["indexes"]["by_handle"][format!("{handle:X}")], 0);
+        assert_eq!(value["source_file"]["encoding"], "base64");
+
+        let restored_count = write_json_to_cad(&json_path, &output_base).unwrap();
+        assert_eq!(restored_count, 1);
+        assert!(with_extension(&output_base, "dxf").exists());
+        assert!(with_extension(&output_base, "dwg").exists());
+        assert_eq!(
+            fs::read(&source_path).unwrap(),
+            fs::read(with_extension(&output_base, "dxf")).unwrap()
+        );
+
+        let corrupt_json_path = temp_dir.path.join("corrupt.cad.json");
+        let mut corrupt_value = value;
+        corrupt_value["source_file"]["data"] = serde_json::Value::String("AAAA".to_owned());
+        write_json_value(&corrupt_json_path, &corrupt_value, false).unwrap();
+        assert!(
+            write_json_to_cad(&corrupt_json_path, &temp_dir.path.join("corrupt-output")).is_err()
+        );
+
+        let original = extract_file(&source_path).unwrap();
+        let restored = extract_file(&with_extension(&output_base, "dxf")).unwrap();
+        let report = build_semantic_diff_report(&original, &restored, 20);
+        assert!(
+            report.equivalent,
+            "roundtrip differences: {:?}",
+            report.fingerprint_differences
+        );
     }
 
     #[test]
@@ -1373,7 +2654,9 @@ mod tests {
 
         let mut document = CadDocument::new();
         document
-            .add_entity(EntityType::Line(Line::from_coords(1.0, 2.0, 0.0, 3.0, 4.0, 0.0)))
+            .add_entity(EntityType::Line(Line::from_coords(
+                1.0, 2.0, 0.0, 3.0, 4.0, 0.0,
+            )))
             .unwrap();
         write_json_value(&json_path, &document, true).unwrap();
 
@@ -1402,36 +2685,59 @@ mod tests {
     #[test]
     fn semantic_diff_ignores_entity_order() {
         let mut left = CadDocument::new();
-        left.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0)))
-            .unwrap();
-        left.add_entity(EntityType::Circle(Circle::from_coords(10.0, 10.0, 0.0, 2.0)))
-            .unwrap();
+        let mut left_line = Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0);
+        left_line.common.handle = Handle::new(0x101);
+        left.add_entity(EntityType::Line(left_line)).unwrap();
+        let mut left_circle = Circle::from_coords(10.0, 10.0, 0.0, 2.0);
+        left_circle.common.handle = Handle::new(0x102);
+        left.add_entity(EntityType::Circle(left_circle)).unwrap();
 
         let mut right = CadDocument::new();
-        right
-            .add_entity(EntityType::Circle(Circle::from_coords(10.0, 10.0, 0.0, 2.0)))
-            .unwrap();
-        right
-            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0)))
-            .unwrap();
+        let mut right_circle = Circle::from_coords(10.0, 10.0, 0.0, 2.0);
+        right_circle.common.handle = Handle::new(0x102);
+        right.add_entity(EntityType::Circle(right_circle)).unwrap();
+        let mut right_line = Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0);
+        right_line.common.handle = Handle::new(0x101);
+        right.add_entity(EntityType::Line(right_line)).unwrap();
 
         let left = extract_document(left, PathBuf::from("left.dxf"), 0);
         let right = extract_document(right, PathBuf::from("right.dxf"), 0);
         let report = build_semantic_diff_report(&left, &right, 10);
 
         assert!(report.equivalent);
+        assert!(report.entity_handles_preserved);
         assert!(report.fingerprint_differences.is_empty());
+    }
+
+    #[test]
+    fn embedded_source_base64_roundtrips_binary_data() {
+        for bytes in [
+            b"".as_slice(),
+            b"f".as_slice(),
+            b"fo".as_slice(),
+            b"foo".as_slice(),
+            b"foob".as_slice(),
+            b"fooba".as_slice(),
+            b"foobar".as_slice(),
+            &[0, 1, 2, 127, 128, 255],
+        ] {
+            assert_eq!(decode_base64(&encode_base64(bytes)).unwrap(), bytes);
+        }
     }
 
     #[test]
     fn semantic_diff_detects_geometry_changes() {
         let mut left = CadDocument::new();
-        left.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0)))
-            .unwrap();
+        left.add_entity(EntityType::Line(Line::from_coords(
+            0.0, 0.0, 0.0, 5.0, 0.0, 0.0,
+        )))
+        .unwrap();
 
         let mut right = CadDocument::new();
         right
-            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 6.0, 0.0, 0.0)))
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 0.0, 0.0, 6.0, 0.0, 0.0,
+            )))
             .unwrap();
 
         let left = extract_document(left, PathBuf::from("left.dxf"), 0);
@@ -1444,43 +2750,64 @@ mod tests {
 
     #[test]
     fn normalize_output_version_upgrades_legacy_and_unknown_versions() {
-        assert_eq!(normalize_output_version(DxfVersion::Unknown), DxfVersion::AC1024);
-        assert_eq!(normalize_output_version(DxfVersion::AC1015), DxfVersion::AC1024);
-        assert_eq!(normalize_output_version(DxfVersion::AC1024), DxfVersion::AC1024);
-        assert_eq!(normalize_output_version(DxfVersion::AC1032), DxfVersion::AC1032);
+        assert_eq!(
+            normalize_output_version(DxfVersion::Unknown),
+            DxfVersion::AC1024
+        );
+        assert_eq!(
+            normalize_output_version(DxfVersion::AC1015),
+            DxfVersion::AC1024
+        );
+        assert_eq!(
+            normalize_output_version(DxfVersion::AC1024),
+            DxfVersion::AC1024
+        );
+        assert_eq!(
+            normalize_output_version(DxfVersion::AC1032),
+            DxfVersion::AC1032
+        );
     }
 
     #[test]
-    fn semantic_diff_ignores_unsupported_entities() {
+    fn semantic_diff_detects_missing_unsupported_entity_handles() {
         let mut left = CadDocument::new();
-        left.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0)))
-            .unwrap();
+        left.add_entity(EntityType::Line(Line::from_coords(
+            0.0, 0.0, 0.0, 5.0, 0.0, 0.0,
+        )))
+        .unwrap();
         let mut point = Point::from_coords(1.0, 1.0, 0.0);
         point.common.layer = "ANNO".to_owned();
         left.add_entity(EntityType::Point(point)).unwrap();
 
         let mut right = CadDocument::new();
         right
-            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0)))
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 0.0, 0.0, 5.0, 0.0, 0.0,
+            )))
             .unwrap();
 
         let left = extract_document(left, PathBuf::from("left.dxf"), 0);
         let right = extract_document(right, PathBuf::from("right.dxf"), 0);
         let report = build_semantic_diff_report(&left, &right, 10);
 
-        assert!(report.equivalent);
+        assert!(!report.equivalent);
+        assert!(!report.entity_handles_preserved);
         assert!(report.fingerprint_differences.is_empty());
     }
 
     #[test]
     fn semantic_diff_tolerates_small_float_noise() {
         let mut left = CadDocument::new();
-        left.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 5.000000, 0.0, 0.0)))
-            .unwrap();
+        left.add_entity(EntityType::Line(Line::from_coords(
+            0.0, 0.0, 0.0, 5.000000, 0.0, 0.0,
+        )))
+        .unwrap();
 
         let mut right = CadDocument::new();
         right
-            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 5.000001, 0.0, 0.0)))
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 0.0, 0.0, 5.000001, 0.0, 0.0,
+            )))
             .unwrap();
 
         let left = extract_document(left, PathBuf::from("left.dxf"), 0);
@@ -1495,11 +2822,15 @@ mod tests {
     fn semantic_diff_normalizes_layout_block_names() {
         let mut left_doc = CadDocument::new();
         left_doc
-            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0)))
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 0.0, 0.0, 5.0, 0.0, 0.0,
+            )))
             .unwrap();
         let mut right_doc = CadDocument::new();
         right_doc
-            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0)))
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 0.0, 0.0, 5.0, 0.0, 0.0,
+            )))
             .unwrap();
 
         let mut left = extract_document(left_doc, PathBuf::from("left.dxf"), 0);

@@ -1,4 +1,4 @@
-use acadrust::{Arc, Vector3};
+use acadrust::Arc;
 #[test]
 fn test_arc() {
     let mut arc = Arc::default();

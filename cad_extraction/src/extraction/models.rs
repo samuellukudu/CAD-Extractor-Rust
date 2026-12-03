@@ -1,6 +1,9 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
-use acadrust::{CadDocument, entities::{SplineFlags, hatch::BoundaryPathFlags}};
+use acadrust::{
+    CadDocument,
+    entities::{SplineFlags, hatch::BoundaryPathFlags},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct Point2 {
